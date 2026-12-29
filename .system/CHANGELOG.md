@@ -2,6 +2,28 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.5.0] - 2026-12-30
+
+### Added
+- **Korunan dosyaların kopyası saklanır**: Korumaya alınan her dosyanın bir kopyası `.system\vault` içinde tutulur.
+  Dosya değiştikçe kopya arka planda güncellenir; koruma sürdükçe kopya da durur.
+- **Silinen korunan dosya bildirimi**: Korunan bir dosya başka bir yoldan silinirse (ya da taşınırsa) uygulama bildirir:
+  - **Kurtar** kopyayı eski yerine geri koyar, koruma sürer. Birden çok dosya varsa **Tümünü kurtar** çıkar.
+  - **Sil** onay aldıktan sonra kopyayı ve korumayı kaldırır. Geri Dönüşüm Kutusu açıksa kopya, dosyanın kendi adı ve
+    konumuyla kutuya gider.
+  - Pencere arkadaysa Windows bildirimi de gösterilir. Uygulama kapalıyken silinenler sonraki açılışta bildirilir.
+- Korunanlar sayfasında her dosyanın kopya durumu ve kopyaların kapladığı toplam alan görünür.
+
+### Changed
+- Korunan dosyalar İnceleme ekranından silinemez; önce korumaları kaldırılmalıdır.
+- "Eksikleri Temizle" yalnızca kopyası da bulunmayan kayıtları kaldırır.
+- Takılı olmayan bir sürücüdeki korunan dosyalar silinmiş sayılmaz.
+
+### Fixed
+- Koruma listesi okunamazsa tüm dosyalar korumasız sayılıyordu. Artık listenin yedeği kullanılır; o da okunamazsa
+  hiçbir dosya silinmez.
+- En küçük pencerede Ayarlar'daki Kaydet düğmesi ekran dışında kalıyor, Hakkında'daki Denetle düğmesinin üstü örtülüyordu.
+
 ## [3.4.0] - 2026-10-14
 
 ### Added

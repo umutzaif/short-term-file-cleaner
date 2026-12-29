@@ -1,4 +1,4 @@
-﻿# Kısa Süreli Dosya Temizleyici v3.4
+﻿# Kısa Süreli Dosya Temizleyici v3.5
 # Ana uygulama: Genel Bakış, İnceleme (Sil / Koru / Atla), Korunanlar, Ayarlar, Geçmiş, Hakkında
 # GitHub: https://github.com/umutzaif/short-term-file-cleaner
 #
@@ -64,7 +64,10 @@ if ($Startup) {
     $script:AutoDeleted = Invoke-AutoCleanup -Config $cfg
     $script:StartupPending = @(Get-ManagedFiles -Config $cfg | Where-Object { $_.Stage -eq 'warning' }).Count
     if ($script:StartupPending -gt 0) { Write-Log "Uyari: $($script:StartupPending) dosya incelemeyi bekliyor" }
-    elseif (-not $cfg.showOnStartup) {
+    $script:LostAtStartup = @(Get-LostEntries).Count
+    if ($script:LostAtStartup -gt 0) { Write-Log "Uyari: $($script:LostAtStartup) korunan dosya yerinde yok" }
+    if ($script:StartupPending -eq 0 -and $script:LostAtStartup -eq 0 -and -not $cfg.showOnStartup) {
+        Sync-ProtectedCopies
         Write-Log 'Islem gerektiren dosya bulunamadi'
         exit
     }
@@ -97,7 +100,7 @@ $G = @{}
     Delete = 0xE74D; Folder = 0xE838; Refresh = 0xE72C; Skip = 0xE893; Add = 0xE710; Check = 0xE73E
     Clock = 0xE823; Files = 0xE8B7; Broom = 0xE75C; Power = 0xE7E8; Link = 0xE71B; Open = 0xE8E5
     Warn = 0xE7BA; Fire = 0xE945; Recycle = 0xE74D; Calendar = 0xE787; Bug = 0xEBE8; Clear = 0xE894
-    Download = 0xE896; Sync = 0xE895; Moon = 0xE708; Sun = 0xE706; Monitor = 0xE7F4; Drive = 0xEDA2
+    Download = 0xE896; Sync = 0xE895; Moon = 0xE708; Sun = 0xE706; Monitor = 0xE7F4; Drive = 0xEDA2; Restore = 0xE7A7
 }.GetEnumerator() | ForEach-Object { $G[$_.Key] = [string][char]$_.Value }
 
 function Get-HeroColor {
@@ -335,6 +338,48 @@ function Show-Toast {
     $toastTimer.Start()
 }
 
+# Korunan bir dosya başka yoldan silindiğinde tüm sayfaların üstünde görünen bildirim: Kurtar / Sil
+$alertHost = New-Object System.Windows.Forms.Panel
+$alertHost.Height = 84
+$alertHost.Visible = $false
+$alertHost.Padding = New-Object System.Windows.Forms.Padding(0, 0, 0, 16)
+Add-Dock $content $alertHost 'Top'
+$alertCard = New-Card 68 13
+$alertCard.Fill = [StfcUi.Gfx]::Mix($C.Card, $C.Danger, 0.12)
+$alertCard.BorderColor = [StfcUi.Gfx]::Mix($C.Border, $C.Danger, 0.5)
+Add-Dock $alertHost $alertCard 'Fill'
+$alertButtons = New-Object System.Windows.Forms.FlowLayoutPanel
+$alertButtons.FlowDirection = 'RightToLeft'
+$alertButtons.WrapContents = $false
+$alertButtons.AutoSize = $true
+$alertButtons.AutoSizeMode = 'GrowAndShrink'
+Add-Dock $alertCard $alertButtons 'Right'
+$btnRestore = New-Button 'Kurtar' $G.Restore 'Solid' $C.Success 116 40 { Invoke-RestoreFlow @($script:Lost | Select-Object -First 1) }
+$btnForget = New-Button 'Sil' $G.Delete 'Outline' $C.Danger 90 40 { Invoke-ForgetFlow }
+$btnRestoreAll = New-Button 'Tümünü kurtar' '' 'Ghost' $C.Accent 130 40 { Invoke-RestoreFlow $script:Lost }
+foreach ($b in @($btnForget, $btnRestore, $btnRestoreAll)) { $alertButtons.Controls.Add($b) }
+$alertGlyph = New-Label $G.Warn (New-UiFont 15 ([StfcUi.Theme]::IconFamily)) $C.Danger 'MiddleCenter'
+$alertGlyph.Width = 40
+Add-Dock $alertCard $alertGlyph 'Left'
+$alertTexts = New-Object System.Windows.Forms.Panel
+$alertTexts.BackColor = [System.Drawing.Color]::Transparent
+$alertTexts.Padding = New-Object System.Windows.Forms.Padding(6, 0, 0, 0)
+Add-Dock $alertCard $alertTexts 'Fill'
+$alertTitle = New-Label '' (New-UiFont 10 'Segoe UI Semibold')
+$alertTitle.Height = 22
+Add-Dock $alertTexts $alertTitle 'Top'
+$alertSub = New-Label '' (New-UiFont 9) $C.Muted 'TopLeft'
+Add-Dock $alertTexts $alertSub 'Fill'
+
+# Şerit yalnızca karar verilen sayfalarda görünür (Ayarlar gibi dolu sayfaları aşağı itmesin);
+# diğer sayfalarda menüdeki rozet uyarır. Pencere alçaksa Genel Bakış'ın orta satırı yer açar.
+$script:Lost = @()
+function Update-AlertLayout {
+    $show = $script:Lost.Count -gt 0 -and @('dash', 'review', 'protected') -contains $script:CurrentPage
+    $alertHost.Visible = $show
+    $lifeRow.Visible = -not ($show -and $content.ClientSize.Height -lt [StfcUi.Theme]::S(720))
+}
+
 function New-Page {
     param([string]$Name, [string]$Title, [string]$Subtitle)
     $page = New-Object System.Windows.Forms.Panel
@@ -375,6 +420,7 @@ function Show-Page {
         $script:NavItems[$key].Active = ($key -eq $Name)
     }
     $script:CurrentPage = $Name
+    Update-AlertLayout
     if ($Name -eq 'log') { Update-LogView }
 }
 #endregion
@@ -609,6 +655,8 @@ function Invoke-DeleteFlow {
 $btnDelete = New-Button 'Sil' $G.Delete 'Solid' $C.Danger 130 42 {
     $paths = Get-CheckedPaths $revGrid
     if ($paths.Count -eq 0) { Show-Toast 'Önce en az bir dosya seçin' $C.Warning $G.Warn; return }
+    $locked = @($paths | Where-Object { $script:FileIndex.ContainsKey($_) -and $script:FileIndex[$_].Stage -eq 'protected' })
+    if ($locked.Count -gt 0) { Show-Toast "Seçimde $($locked.Count) korunan dosya var · silmek için önce korumasını kaldırın" $C.Warning $G.Shield; return }
     Invoke-DeleteFlow $paths
 }
 $btnProtect = New-Button 'Koru' $G.Shield 'Solid' $C.Success 130 42 {
@@ -616,6 +664,7 @@ $btnProtect = New-Button 'Koru' $G.Shield 'Solid' $C.Success 130 42 {
     if ($paths.Count -eq 0) { Show-Toast 'Önce en az bir dosya seçin' $C.Warning $G.Warn; return }
     $n = Add-Protection $paths
     Update-All
+    $script:GuardTimer.Interval = 300
     Show-Toast "$n dosya korumaya alındı" $C.Success $G.Shield
 }
 $btnSkip = New-Button 'Atla' $G.Skip 'Ghost' $C.Accent 120 42 {
@@ -713,7 +762,7 @@ function Update-ReviewGrid {
 #endregion
 
 #region Sayfa: Korunanlar
-$prot = New-Page 'protected' 'Korunan Dosyalar' 'Bu dosyalar süreleri dolsa bile otomatik silinmez.'
+$prot = New-Page 'protected' 'Korunanlar' 'Bu dosyalar otomatik silinmez ve birer kopyaları saklanır.'
 $prot.Actions.Controls.Add((New-Button 'Dosya Ekle' $G.Add 'Solid' $C.Accent 140 40 {
             $dlg = New-Object System.Windows.Forms.OpenFileDialog
             $dlg.InitialDirectory = $script:BaseFolder
@@ -725,20 +774,23 @@ $prot.Actions.Controls.Add((New-Button 'Dosya Ekle' $G.Add 'Solid' $C.Accent 140
             if ($inside.Count -gt 0) {
                 $n = Add-Protection $inside
                 Update-All
+                $script:GuardTimer.Interval = 300
                 Show-Toast "$n dosya korumaya alındı" $C.Success $G.Shield
             }
         }))
 $prot.Actions.Controls.Add((New-Button 'Korumayı Kaldır' $G.Clear 'Outline' $C.Danger 170 40 {
             $rels = Get-CheckedPaths $protGrid
             if ($rels.Count -eq 0) { Show-Toast 'Önce en az bir dosya seçin' $C.Warning $G.Warn; return }
-            Remove-Protection $rels
+            $n = Remove-Protection $rels
             Update-All
-            Show-Toast "$($rels.Count) dosyanın koruması kaldırıldı" $C.Warning $G.Shield
+            if ($n -eq 0) { Show-Toast 'Dosya yerinde değil; saklanan kopyası son kopya olduğu için koruma sürüyor' $C.Warning $G.Warn }
+            else { Show-Toast "$n dosyanın koruması kaldırıldı" $C.Warning $G.Shield }
         }))
 $prot.Actions.Controls.Add((New-Button 'Eksikleri Temizle' $G.Refresh 'Ghost' $C.Accent 170 40 {
-            $missing = @(Get-ProtectedEntries | Where-Object { -not (Test-Path -LiteralPath (Resolve-ProtectedPath $_.path)) } | ForEach-Object { $_.path })
+            # Yalnızca kopyası da olmayan kayıtlar; kopyası olanlar bildirimdeki Kurtar / Sil ile sonuçlanır.
+            $missing = @(Get-ProtectedEntries | Where-Object { (Get-ProtectedState $_) -eq 'missing' -and -not (Test-ProtectedCopy $_) } | ForEach-Object { $_.path })
             if ($missing.Count -eq 0) { Show-Toast 'Listede eksik dosya yok'; return }
-            Remove-Protection $missing
+            [void](Remove-Protection $missing)
             Update-All
             Show-Toast "$($missing.Count) eksik kayıt listeden çıkarıldı"
         }))
@@ -750,23 +802,177 @@ $protGrid = New-Grid
 [void]$protGrid.AddText('ext', 'TÜR', 64, $false)
 [void]$protGrid.AddText('path', 'DOSYA YOLU', 0, $true)
 [void]$protGrid.AddText('date', 'KORUNMA TARİHİ', 170, $false)
-[void]$protGrid.AddText('status', 'DURUM', 120, $false)
+[void]$protGrid.AddText('status', 'DURUM', 190, $false)
 $protGrid.Columns['date'].DefaultCellStyle.ForeColor = $C.Muted
 $protGrid.Add_CellDoubleClick({ param($s, $e) if ($e.RowIndex -ge 0) { Open-InExplorer (Resolve-ProtectedPath ([string]$protGrid.Rows[$e.RowIndex].Tag)) } })
 Add-Dock $protCard $protGrid 'Fill'
 
+function Get-ProtectedStatus {
+    param($Entry)
+    $hasCopy = Test-ProtectedCopy $Entry
+    switch (Get-ProtectedState $Entry) {
+        'missing' { if ($hasCopy) { return @('Silinmiş · kurtarılabilir', $C.Danger) } else { return @('Bulunamadı', $C.Muted) } }
+        'offline' { return @('Sürücü bağlı değil', $C.Muted) }
+    }
+    if ($script:CopyErrors.ContainsKey([string]$Entry.path)) { return @($(if ($hasCopy) { 'Kopya güncellenemedi' } else { 'Kopya alınamadı' }), $C.Warning) }
+    if ($hasCopy) { return @('Kopyası saklanıyor', $C.Success) }
+    return @('Kopyalanıyor…', $C.Accent2)
+}
+
 function Update-ProtectedGrid {
+    $checked = Get-CheckedPaths $protGrid
     $protGrid.Rows.Clear()
-    foreach ($e in Get-ProtectedEntries) {
-        $exists = Test-Path -LiteralPath (Resolve-ProtectedPath $e.path)
+    $entries = @(Get-ProtectedEntries)
+    foreach ($e in $entries) {
+        $status = Get-ProtectedStatus $e
         $date = [string]$e.protectedDate
         try { $date = ([datetime]$e.protectedDate).ToString('dd.MM.yyyy HH:mm') } catch { }
-        $i = $protGrid.Rows.Add($false, [System.IO.Path]::GetExtension($e.path), $e.path, $date, $(if ($exists) { 'Mevcut' } else { 'Bulunamadı' }))
+        $i = $protGrid.Rows.Add(($checked -contains $e.path), [System.IO.Path]::GetExtension($e.path), $e.path, $date, $status[0])
         $protGrid.Rows[$i].Tag = [string]$e.path
-        $protGrid.Rows[$i].Cells['status'].Style.ForeColor = if ($exists) { $C.Success } else { $C.Muted }
+        $protGrid.Rows[$i].Cells['status'].Style.ForeColor = $status[1]
     }
     $protGrid.ClearSelection()
+    if ($entries.Count -gt 0) { $prot.Subtitle.Text = "Otomatik silinmez · kopyalar $(Format-Size (Get-VaultSize))" }
+    else { $prot.Subtitle.Text = 'Bu dosyalar otomatik silinmez ve birer kopyaları saklanır.' }
 }
+#endregion
+
+#region Korunan dosya nöbeti: kopyaları günceller, silinenleri bildirir
+$script:CopyErrors = @{}      # yol -> { Message, RetryAt }
+$script:CopyJob = $null
+$script:GuardBusy = $false
+
+function Update-LostAlert {
+    $script:Lost = @(Get-LostEntries)
+    $n = $script:Lost.Count
+    $script:NavItems['protected'].Badge = $n
+    if ($n -gt 0) {
+        $e = $script:Lost[0]
+        $name = [System.IO.Path]::GetFileName($e.path)
+        $folder = [System.IO.Path]::GetDirectoryName([string]$e.path)
+        if (-not [System.IO.Path]::IsPathRooted([string]$e.path)) { $folder = "short-term-files\$folder".TrimEnd('\') }
+        $alertTitle.Text = if ($n -gt 1) { "Korunan dosya silinmiş (1/$n): $name" } else { "Korunan dosya silinmiş: $name" }
+        $alertSub.Text = "Kopyası saklanıyor ($(Format-Size ([double]$e.copySize))) · $folder"
+        $btnRestoreAll.Visible = ($n -gt 1)
+    }
+    Update-AlertLayout
+}
+$form.Add_Resize({ Update-AlertLayout })
+
+function Invoke-RestoreFlow {
+    param([object[]]$Entries)
+    if ($script:GuardBusy -or $Entries.Count -eq 0) { return }
+    $script:GuardBusy = $true
+    $done = 0
+    $errors = @()
+    $form.Enabled = $false
+    try {
+        foreach ($e in $Entries) {
+            $alertTitle.Text = "Kurtarılıyor: $([System.IO.Path]::GetFileName($e.path))"
+            try { Restore-ProtectedFile $e -OnWait { Wait-Ui 30 }; $done++ }
+            catch {
+                $errors += $_.Exception.Message
+                Write-Log "Kurtarma hatasi: $($e.path) - $($_.Exception.Message)"
+            }
+        }
+    }
+    finally { $form.Enabled = $true; $script:GuardBusy = $false }
+    Update-All
+    if ($errors) { Show-Toast "Kurtarılamadı: $($errors[0])" $C.Danger $G.Warn }
+    else { Show-Toast $(if ($done -gt 1) { "$done dosya eski yerlerine geri kondu" } else { 'Dosya eski yerine geri kondu · koruma sürüyor' }) $C.Success $G.Restore }
+}
+
+function Invoke-ForgetFlow {
+    if ($script:GuardBusy -or $script:Lost.Count -eq 0) { return }
+    $script:GuardBusy = $true
+    try {
+        $e = $script:Lost[0]
+        $recycle = (Get-Config).useRecycleBin
+        $name = [System.IO.Path]::GetFileName($e.path)
+        $text = if ($recycle) { "`"$name`" dosyasının saklanan kopyası Geri Dönüşüm Kutusu'na atılacak ve koruması kaldırılacak." }
+        else { "`"$name`" dosyasının saklanan son kopyası kalıcı olarak silinecek. Bu işlem geri alınamaz." }
+        if ([System.Windows.Forms.MessageBox]::Show($form, $text, 'Kopyayı sil', 'OKCancel', 'Warning', 'Button2') -ne 'OK') { return }
+        Remove-LostFile $e $recycle
+        Show-Toast $(if ($recycle) { "Kopya Geri Dönüşüm Kutusu'na atıldı" } else { 'Kopya kalıcı olarak silindi' }) $C.Warning $G.Delete
+    }
+    catch {
+        Write-Log "Kopya silme hatasi: $($_.Exception.Message)"
+        Show-Toast "Silinemedi: $($_.Exception.Message)" $C.Danger $G.Warn
+    }
+    finally { $script:GuardBusy = $false }
+    Update-All
+}
+
+# Pencere önde değilken Windows bildirimi gösterir; tıklanınca uygulama öne gelir.
+$script:Tray = New-Object System.Windows.Forms.NotifyIcon
+$script:Tray.Icon = $form.Icon
+$script:Tray.Text = $script:AppTitle
+$showApp = {
+    if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }
+    $form.Activate()
+    $script:Tray.Visible = $false
+}
+$script:Tray.Add_BalloonTipClicked($showApp)
+$script:Tray.Add_Click($showApp)
+$form.Add_Activated({ $script:Tray.Visible = $false })
+
+function Show-LostNotification {
+    param([object[]]$Entries)
+    if ([System.Windows.Forms.Form]::ActiveForm) { return }
+    $text = if ($Entries.Count -gt 1) { "$($Entries.Count) korunan dosya silindi. Kopyaları saklanıyor." }
+    else { "$([System.IO.Path]::GetFileName($Entries[0].path)) silindi. Kopyası saklanıyor." }
+    $script:Tray.Visible = $true
+    $script:Tray.ShowBalloonTip(10000, 'Korunan dosya silindi', "$text Kurtarmak veya silmek için tıklayın.", 'Warning')
+}
+
+function Set-CopyError {
+    param([string]$Path, [string]$Message)
+    $old = $script:CopyErrors[$Path]
+    if (-not $old -or $old.Message -ne $Message) { Write-Log "Koruma kopyasi alinamadi: $Path - $Message" }
+    $script:CopyErrors[$Path] = @{ Message = $Message; RetryAt = (Get-Date).AddMinutes(1) }
+}
+
+# Kopyalar sırayla, arka planda alınır; pencere bu sırada donmaz.
+function Step-CopyQueue {
+    if ($script:CopyJob) {
+        if (-not $script:CopyJob.Copy.Task.IsCompleted) { return $true }
+        $job = $script:CopyJob
+        $script:CopyJob = $null
+        try { Complete-ProtectedCopy $job; $script:CopyErrors.Remove($job.Path) }
+        catch { Set-CopyError $job.Path $_.Exception.Message }
+        Update-ProtectedGrid
+    }
+    foreach ($e in Get-ProtectedEntries) {
+        $err = $script:CopyErrors[[string]$e.path]
+        if ($err -and (Get-Date) -lt $err.RetryAt) { continue }
+        try {
+            if (-not (Test-CopyNeeded $e)) { continue }
+            $script:CopyJob = Start-ProtectedCopy $e
+            return $true
+        }
+        catch { Set-CopyError ([string]$e.path) $_.Exception.Message; Update-ProtectedGrid }
+    }
+    return $false
+}
+
+$script:GuardTimer = New-Object System.Windows.Forms.Timer
+$script:GuardTimer.Interval = 300
+$script:GuardTimer.Add_Tick({
+        if ($script:GuardBusy) { return }
+        $script:GuardBusy = $true
+        try {
+            $before = @($script:Lost | ForEach-Object { $_.path })
+            $now = @(Get-LostEntries)
+            $new = @($now | Where-Object { $before -notcontains $_.path })
+            if ($new.Count -gt 0 -or $now.Count -ne $before.Count) {
+                Update-All
+                if ($new.Count -gt 0) { Show-LostNotification $new }
+            }
+            $script:GuardTimer.Interval = $(if (Step-CopyQueue) { 300 } else { 4000 })
+        }
+        catch { Write-Log "Koruma denetimi hatasi: $($_.Exception.Message)" }
+        finally { $script:GuardBusy = $false }
+    })
 #endregion
 
 #region Sayfa: Klasörler
@@ -854,6 +1060,7 @@ function Update-FoldersGrid {
 
 #region Sayfa: Ayarlar
 $set = New-Page 'settings' 'Ayarlar' 'Süreleri ve silme davranışını kendinize göre ayarlayın.'
+$set.Page.AutoScroll = $true   # alçak pencerede Kaydet düğmesine ulaşılabilsin
 
 # Etiketler her zaman satırdaki düğme/anahtarların arkasında kalır; dar pencerede üstlerini örtmez.
 function New-SettingRow {
@@ -933,7 +1140,7 @@ $sep2.BackColor = $C.Border
 $sep2.SetBounds(22, 92, 936, 1)
 $sep2.Anchor = 'Top,Left,Right'
 $recCard.Controls.Add($sep2)
-New-SettingRow $recCard 'Oturum açılışında her zaman göster' 'Kapalıyken uygulama yalnızca incelenecek dosya olduğunda açılır.' 110
+New-SettingRow $recCard 'Oturum açılışında her zaman göster' 'Kapalıyken uygulama yalnızca kararınızı bekleyen dosya olduğunda açılır.' 110
 $togStartup = New-Object StfcUi.Toggle
 $togStartup.SetBounds(892, 122, 50, 26)
 $togStartup.Anchor = 'Top,Right'
@@ -1102,6 +1309,9 @@ $btnUpdInstall.Anchor = 'Top,Right'
 $btnUpdInstall.Visible = $false
 $updCard.Controls.Add($btnUpdInstall)
 Add-Dock $about.Page $updCard 'Top'
+# Dar pencerede metinler düğmelerin üstüne taşmasın
+foreach ($l in @($updTitle, $updSub)) { $l.Anchor = 'Top,Left' }
+$btnUpdCheck.Add_LocationChanged({ foreach ($l in @($updTitle, $updSub)) { $l.Width = [math]::Max(0, $btnUpdCheck.Left - $l.Left - [StfcUi.Theme]::S(8)) } })
 
 Add-Spacer $about.Page 18
 $steps = New-Object System.Windows.Forms.TableLayoutPanel
@@ -1292,7 +1502,7 @@ function Update-Dashboard {
     $tileSoon.Value = "$($soon.Count + $expired)"
     $tileSoon.Sub = '2 gün içinde otomatik silinecek'
     $tileProt.Value = "$protectedFiles"
-    $tileProt.Sub = 'Otomatik silmeden muaf'
+    $tileProt.Sub = if ($protectedFiles -gt 0) { "Kopyaları saklanıyor · $(Format-Size (Get-VaultSize))" } else { 'Otomatik silmeden muaf' }
 
     $stats = Get-CleanupStats
     if ($stats.TotalFiles -gt 0) {
@@ -1333,6 +1543,7 @@ function Update-All {
     Update-Dashboard
     Update-ReviewGrid
     Update-ProtectedGrid
+    Update-LostAlert
     Update-FoldersGrid
     if ($script:CurrentPage -eq 'log') { Update-LogView }
 }
@@ -1526,10 +1737,21 @@ $form.Add_Shown({
                 if (-not $Startup -and -not $script:Config.setupDone) { Invoke-SetupWizard }
             })
         $deferred.Start()
+        $script:GuardTimer.Start()
     })
 
 $form.Add_FormClosed({
         if ($Startup) { Write-Log 'Inceleme penceresi kapatildi' }
+        # Hemen kapatılsa bile yeni korunan dosyaların kopyası alınsın (en fazla 500 MB; kalanı sonraki açılışta)
+        $script:GuardTimer.Stop()
+        $script:Tray.Dispose()
+        $form.Hide()
+        if ($script:CopyJob) {
+            $job = $script:CopyJob
+            $script:CopyJob = $null
+            if ($job.Copy.In.Length -le 500MB) { try { Complete-ProtectedCopy $job } catch { Write-Log "Koruma kopyasi alinamadi: $($job.Path) - $($_.Exception.Message)" } }
+        }
+        Sync-ProtectedCopies -MaxBytes 500MB
         try { $script:InstanceMutex.ReleaseMutex() } catch { }
     })
 

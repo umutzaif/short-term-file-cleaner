@@ -2,7 +2,7 @@
 # MainApp.ps1, Install.ps1, Uninstall.ps1 ve build\Build.ps1 tarafından dot-source edilir.
 # Not: Tüm dosya işlemleri -LiteralPath kullanır; köşeli parantez içeren adlar ([ ]) joker karakter sayılmaz.
 
-$script:AppVersion    = '3.4.0'
+$script:AppVersion    = '3.5.0'
 $script:AppTitle      = 'Kısa Süreli Dosya Temizleyici'
 $script:RepoUrl       = 'https://github.com/umutzaif/short-term-file-cleaner'
 $script:UpdateApi     = 'https://api.github.com/repos/umutzaif/short-term-file-cleaner/releases/latest'
@@ -14,6 +14,8 @@ $script:AppPng        = Join-Path $script:AssetsFolder 'app.png'
 $script:FolderIcon    = Join-Path $script:AssetsFolder 'folder.ico'
 $script:ConfigFile    = Join-Path $script:SystemFolder 'config.json'
 $script:ProtectedFile = Join-Path $script:SystemFolder 'protected-files.json'
+$script:ProtectedBackup = Join-Path $script:SystemFolder 'protected-files.bak.json'
+$script:VaultFolder   = Join-Path $script:SystemFolder 'vault'
 $script:LogFile       = Join-Path $script:SystemFolder 'cleanup.log'
 $script:StatsFile     = Join-Path $script:SystemFolder 'stats.json'
 $script:AppExeName    = 'Dosya Temizleyici.exe'
@@ -28,7 +30,7 @@ $script:AppDirs  = @('.system', '.git', '.github')
 $script:AppFiles = @($script:AppExeName, '.gitignore', 'desktop.ini')
 # Eski sürümlerin kökte bıraktığı uygulama dosyaları (koruma listesinden temizlenir)
 $script:LegacyRootFiles = @('MainApp.ps1', 'README.md', 'LICENSE', 'CHANGELOG.md', '.gitignore', 'cleanup.log')
-$script:DataFiles = @('config.json', 'protected-files.json', 'cleanup.log', 'error.log', 'stats.json')
+$script:DataFiles = @('config.json', 'protected-files.json', 'protected-files.bak.json', 'protected-files.corrupt.json', 'vault', 'cleanup.log', 'error.log', 'stats.json')
 
 #region Log
 function Write-Log {
@@ -203,16 +205,28 @@ function Test-SystemPath {
     return $false
 }
 
+# Liste okunamazsa yedeğinden okunur. İkisi de okunamazsa ProtectedListBroken işaretlenir;
+# bu durumda hiçbir dosya silinmez (korunan bir dosya korumasız sanılmasın diye).
 function Read-ProtectedRaw {
-    if (-not (Test-Path -LiteralPath $script:ProtectedFile)) { return @() }
-    try {
-        $data = Get-Content -LiteralPath $script:ProtectedFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        return @($data.files | Where-Object { $_ -and $_.path })
+    $found = $false
+    foreach ($file in @($script:ProtectedFile, $script:ProtectedBackup)) {
+        if (-not (Test-Path -LiteralPath $file)) { continue }
+        $found = $true
+        try {
+            $data = Get-Content -LiteralPath $file -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+            if (-not $data -or -not $data.PSObject.Properties['files']) { throw 'gecersiz icerik' }
+            $script:ProtectedListBroken = $false
+            return @($data.files | Where-Object { $_ -and $_.path })
+        }
+        catch {
+            if (-not $script:ProtectedErrorLogged) {
+                $script:ProtectedErrorLogged = $true
+                Write-Log "Korunan dosya listesi okunamadi: $(Split-Path -Leaf $file) - $($_.Exception.Message)"
+            }
+        }
     }
-    catch {
-        Write-Log 'Korunan dosya listesi okunamadi'
-        return @()
-    }
+    $script:ProtectedListBroken = $found
+    return @()
 }
 
 function Get-ProtectedEntries {
@@ -221,7 +235,14 @@ function Get-ProtectedEntries {
 
 function Save-ProtectedEntries {
     param([object[]]$Entries)
-    Write-JsonFile $script:ProtectedFile @{ files = @($Entries) }
+    if ($script:ProtectedListBroken -and (Test-Path -LiteralPath $script:ProtectedFile)) {
+        Copy-Item -LiteralPath $script:ProtectedFile -Destination (Join-Path $script:SystemFolder 'protected-files.corrupt.json') -Force -ErrorAction SilentlyContinue
+    }
+    # Önce yedek, sonra asıl liste yazılır: yazma yarıda kesilse bile biri her zaman sağlam kalır.
+    $data = @{ files = @($Entries) }
+    Write-JsonFile $script:ProtectedBackup $data
+    Write-JsonFile $script:ProtectedFile $data
+    $script:ProtectedListBroken = $false
 }
 
 function Add-Protection {
@@ -246,12 +267,197 @@ function Add-Protection {
     return $added
 }
 
+# Korumayı ve saklanan kopyayı kaldırır. Dosyanın kendisi yerinde değilse kopya son nüshadır;
+# o kayıtlara dokunulmaz (bkz. Remove-LostFile).
 function Remove-Protection {
     param([string[]]$RelativePaths)
-    $targets = @($RelativePaths | Where-Object { -not (Test-SystemPath $_) })
-    $remaining = @(Get-ProtectedEntries | Where-Object { $targets -notcontains $_.path })
-    Save-ProtectedEntries $remaining
-    foreach ($rel in $targets) { Write-Log "Koruma kaldirildi: $rel" }
+    $targets = @(Get-ProtectedEntries | Where-Object {
+            $RelativePaths -contains $_.path -and ((Get-ProtectedState $_) -eq 'ok' -or -not (Test-ProtectedCopy $_))
+        })
+    if ($targets.Count -eq 0) { return 0 }
+    $names = @($targets | ForEach-Object { $_.path })
+    Save-ProtectedEntries @(Get-ProtectedEntries | Where-Object { $names -notcontains $_.path })
+    foreach ($e in $targets) {
+        $copy = Get-CopyPath $e
+        if ($copy -and (Test-Path -LiteralPath $copy)) { Remove-Item -LiteralPath $copy -Force -ErrorAction SilentlyContinue }
+        Write-Log "Koruma kaldirildi: $($e.path)"
+    }
+    return $targets.Count
+}
+#endregion
+
+#region Korunan dosyaların kopyaları (.system\vault)
+# Her korunan dosyanın bir kopyası <copyId>.dat olarak saklanır; koruma sürdükçe kopya da durur.
+# copySize/copyWrite, kopyanın alındığı andaki dosyayı tanımlar: dosya değişirse kopya yenilenir.
+function Get-CopyPath {
+    param($Entry)
+    if ([string]$Entry.copyId -notmatch '^[0-9a-f]{32}$') { return $null }
+    return (Join-Path $script:VaultFolder "$($Entry.copyId).dat")
+}
+
+function Test-ProtectedCopy {
+    param($Entry)
+    $copy = Get-CopyPath $Entry
+    return [bool]($copy -and (Test-Path -LiteralPath $copy -PathType Leaf))
+}
+
+# ok: dosya yerinde · missing: silinmiş/taşınmış · offline: sürücü bağlı değil (silinmiş sayılmaz)
+function Get-ProtectedState {
+    param($Entry)
+    $path = Resolve-ProtectedPath $Entry.path
+    if (Test-Path -LiteralPath $path -PathType Leaf) { return 'ok' }
+    if (-not (Test-Path -LiteralPath ([System.IO.Path]::GetPathRoot($path)))) { return 'offline' }
+    return 'missing'
+}
+
+# Silinmiş ama kopyasından kurtarılabilecek dosyalar.
+function Get-LostEntries {
+    return @(Get-ProtectedEntries | Where-Object { (Get-ProtectedState $_) -eq 'missing' -and (Test-ProtectedCopy $_) })
+}
+
+function Get-FileSignature {
+    param([string]$Path)
+    $f = New-Object System.IO.FileInfo($Path)
+    return "$($f.Length)|$($f.LastWriteTimeUtc.Ticks)"
+}
+
+function Test-CopyNeeded {
+    param($Entry)
+    $path = Resolve-ProtectedPath $Entry.path
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+    return -not (Test-ProtectedCopy $Entry) -or (Get-FileSignature $path) -ne "$($Entry.copySize)|$($Entry.copyWrite)"
+}
+
+function Get-VaultSize {
+    if (-not (Test-Path -LiteralPath $script:VaultFolder)) { return [long]0 }
+    return [long](Get-ChildItem -LiteralPath $script:VaultFolder -Filter '*.dat' -Force | Measure-Object -Property Length -Sum).Sum
+}
+
+# Dosyayı arka planda $Target'a kopyalar. Başka programda açık olan dosyalar da okunabilir.
+function Start-FileCopy {
+    param([string]$Source, [string]$Target)
+    $size = (New-Object System.IO.FileInfo($Source)).Length
+    $drive = [System.IO.Path]::GetPathRoot($Target)
+    if ($drive -match '^[A-Za-z]:') {
+        if ((New-Object System.IO.DriveInfo($drive)).AvailableFreeSpace - $size -lt 500MB) { throw 'diskte yeterli bos alan yok' }
+    }
+    $in = New-Object System.IO.FileStream($Source, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read,
+        ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete), 1MB, $true)
+    try { $out = New-Object System.IO.FileStream($Target, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 1MB, $true) }
+    catch { $in.Dispose(); throw }
+    return [pscustomobject]@{ In = $in; Out = $out; Task = $in.CopyToAsync($out, 1MB) }
+}
+
+function Complete-FileCopy {
+    param($Copy)
+    try {
+        $Copy.Task.GetAwaiter().GetResult() | Out-Null
+        $Copy.Out.Flush($true)
+    }
+    finally { $Copy.Out.Dispose(); $Copy.In.Dispose() }
+}
+
+function Start-ProtectedCopy {
+    param($Entry)
+    if (-not (Test-Path -LiteralPath $script:VaultFolder)) { New-Item -ItemType Directory -Path $script:VaultFolder -Force | Out-Null }
+    $source = Resolve-ProtectedPath $Entry.path
+    $id = [guid]::NewGuid().ToString('N')
+    $temp = Join-Path $script:VaultFolder "$id.tmp"
+    $signature = Get-FileSignature $source
+    return [pscustomobject]@{ Path = [string]$Entry.path; Source = $source; Id = $id; Temp = $temp; Signature = $signature; Copy = (Start-FileCopy $source $temp) }
+}
+
+# Kopyayı kasaya yerleştirir. Eski kopya, yenisi listeye yazılana kadar silinmez.
+function Complete-ProtectedCopy {
+    param($Job)
+    try {
+        Complete-FileCopy $Job.Copy
+        if (-not (Test-Path -LiteralPath $Job.Source -PathType Leaf)) { throw 'dosya kopyalanirken silindi' }
+        if ((Get-FileSignature $Job.Source) -ne $Job.Signature) { throw 'dosya kopyalanirken degisti' }
+        $entries = @(Get-ProtectedEntries)
+        $entry = $entries | Where-Object { $_.path -eq $Job.Path } | Select-Object -First 1
+        if (-not $entry) { return }   # bu sırada koruma kaldırıldı
+        $oldCopy = Get-CopyPath $entry
+        $newCopy = Join-Path $script:VaultFolder "$($Job.Id).dat"
+        Move-Item -LiteralPath $Job.Temp -Destination $newCopy -ErrorAction Stop
+        $parts = $Job.Signature -split '\|'
+        $entry | Add-Member -NotePropertyName copyId -NotePropertyValue $Job.Id -Force
+        $entry | Add-Member -NotePropertyName copySize -NotePropertyValue $parts[0] -Force
+        $entry | Add-Member -NotePropertyName copyWrite -NotePropertyValue $parts[1] -Force
+        Save-ProtectedEntries $entries
+        if ($oldCopy -and (Test-Path -LiteralPath $oldCopy)) { Remove-Item -LiteralPath $oldCopy -Force -ErrorAction SilentlyContinue }
+        Write-Log "Koruma kopyasi alindi: $($Job.Path)"
+    }
+    finally {
+        if (Test-Path -LiteralPath $Job.Temp) { Remove-Item -LiteralPath $Job.Temp -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# Eksik ve eskimiş kopyaları bekleyerek tamamlar (arayüz açık değilken).
+function Sync-ProtectedCopies {
+    param([long]$MaxBytes = [long]::MaxValue)
+    foreach ($e in @(Get-ProtectedEntries)) {
+        try {
+            if (-not (Test-CopyNeeded $e)) { continue }
+            $size = (New-Object System.IO.FileInfo((Resolve-ProtectedPath $e.path))).Length
+            if ($size -gt $MaxBytes) { continue }
+            $MaxBytes -= $size
+            Complete-ProtectedCopy (Start-ProtectedCopy $e)
+        }
+        catch { Write-Log "Koruma kopyasi alinamadi: $($e.path) - $($_.Exception.Message)" }
+    }
+}
+
+# Kopyayı eski yerine koyar; koruma ve kopya devam eder. -OnWait: beklerken arayüzü canlı tutar.
+function Restore-ProtectedFile {
+    param($Entry, [scriptblock]$OnWait)
+    $target = Resolve-ProtectedPath $Entry.path
+    if (Test-Path -LiteralPath $target) { return }
+    $source = Get-CopyPath $Entry
+    if (-not $source -or -not (Test-Path -LiteralPath $source)) { throw 'Saklanan kopya bulunamadı' }
+    $dir = [System.IO.Path]::GetDirectoryName($target)
+    [void][System.IO.Directory]::CreateDirectory($dir)
+    $temp = Join-Path $dir ('~' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.tmp')
+    try {
+        $copy = Start-FileCopy $source $temp
+        while ($OnWait -and -not $copy.Task.IsCompleted) { & $OnWait }
+        Complete-FileCopy $copy
+        [System.IO.File]::SetLastWriteTimeUtc($temp, (New-Object datetime([long]$Entry.copyWrite, [System.DateTimeKind]::Utc)))
+        [System.IO.File]::Move($temp, $target)   # hedef bu arada oluştuysa üzerine yazmaz, hata verir
+    }
+    finally {
+        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+    }
+    Write-Log "Korunan dosya kurtarildi: $($Entry.path)"
+}
+
+# Silinmiş dosyanın kopyasını ve korumasını kaldırır. Geri Dönüşüm Kutusu açıksa kopya önce eski yerine
+# taşınıp oradan kutuya atılır; böylece kutuda kendi adıyla görünür ve "Geri yükle" doğru yere koyar.
+function Remove-LostFile {
+    param($Entry, [bool]$Recycle)
+    $target = Resolve-ProtectedPath $Entry.path
+    if (Test-Path -LiteralPath $target) { throw 'Dosya yerine geri gelmiş; kopya silinmedi' }
+    $copy = Get-CopyPath $Entry
+    if ($copy -and (Test-Path -LiteralPath $copy)) {
+        if ($Recycle) {
+            $dir = [System.IO.Path]::GetDirectoryName($target)
+            $created = New-Object System.Collections.Generic.List[string]
+            for ($d = $dir; $d -and -not (Test-Path -LiteralPath $d); $d = [System.IO.Path]::GetDirectoryName($d)) { $created.Add($d) }
+            [void][System.IO.Directory]::CreateDirectory($dir)
+            [System.IO.File]::Move($copy, $target)
+            try { Send-ToRecycleBin $target }
+            catch {
+                if (Test-Path -LiteralPath $target) { [System.IO.File]::Move($target, $copy) }
+                throw
+            }
+            finally {
+                foreach ($d in $created) { try { [System.IO.Directory]::Delete($d) } catch { } }
+            }
+        }
+        else { Remove-Item -LiteralPath $copy -Force -ErrorAction Stop }
+    }
+    Save-ProtectedEntries @(Get-ProtectedEntries | Where-Object { $_.path -ne $Entry.path })
+    Write-Log "Korunan dosyanin kopyasi silindi$(if ($Recycle) { ' (Geri Donusum Kutusu)' }): $($Entry.path)"
 }
 #endregion
 
@@ -377,16 +583,21 @@ function Add-CleanupStats {
 #endregion
 
 #region Silme
+function Send-ToRecycleBin {
+    param([string]$FullPath)
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($FullPath,
+        [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,
+        [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)
+}
+
 function Remove-ManagedFile {
     param([string]$FullPath, [bool]$Recycle)
     if (-not (Test-InManagedFolder $FullPath)) { throw 'Dosya takip edilen klasorlerin disinda' }
     if (Test-SystemPath (Get-RelativePath $FullPath)) { throw 'Uygulama dosyalari silinemez' }
     if (-not (Test-Path -LiteralPath $FullPath -PathType Leaf)) { return $true }
     if ($Recycle) {
-        Add-Type -AssemblyName Microsoft.VisualBasic
-        [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($FullPath,
-            [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,
-            [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)
+        Send-ToRecycleBin $FullPath
     }
     else {
         Remove-Item -LiteralPath $FullPath -Force -ErrorAction Stop
@@ -400,12 +611,15 @@ function Remove-Files {
     $deleted = 0
     $freed = [long]0
     $failed = New-Object System.Collections.Generic.List[string]
+    $protected = @(Get-ProtectedEntries | ForEach-Object { [string]$_.path })
     foreach ($path in $Paths) {
         $rel = Get-RelativePath $path
         $size = [long]0
         try { $size = (Get-Item -LiteralPath $path -Force -ErrorAction Stop).Length } catch { }
         $err = $null
         try {
+            if ($script:ProtectedListBroken) { throw 'koruma listesi okunamadigi icin silme durduruldu' }
+            if ($protected -contains $rel) { throw 'dosya korunuyor' }
             if (Remove-ManagedFile -FullPath $path -Recycle $Recycle) {
                 $deleted++
                 $freed += $size
@@ -448,6 +662,7 @@ function Remove-EmptyFolders {
 function Invoke-AutoCleanup {
     param($Config = (Get-Config))
     $expired = @(Get-ManagedFiles -Config $Config | Where-Object { $_.Stage -eq 'expired' })
+    if ($script:ProtectedListBroken) { Write-Log 'Otomatik silme atlandi: koruma listesi okunamiyor'; return 0 }
     if ($expired.Count -eq 0) { return 0 }
     Write-Log "Otomatik silme: $($expired.Count) dosya bulundu"
     $result = Remove-Files -Paths ($expired | ForEach-Object { $_.FullName }) -Recycle $Config.useRecycleBin -Label 'Otomatik silindi'
@@ -575,6 +790,10 @@ function Invoke-Migration {
     if ($clean.Count -ne $raw.Count) {
         Save-ProtectedEntries $clean
         Write-Log "Koruma listesinden $($raw.Count - $clean.Count) uygulama dosyasi cikarildi"
+    }
+    # Yarıda kalmış koruma kopyaları
+    if (Test-Path -LiteralPath $script:VaultFolder) {
+        Get-ChildItem -LiteralPath $script:VaultFolder -Filter '*.tmp' -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     }
     # Önceki güncellemeden kalan eski dosyalar
     $old = Join-Path $script:SystemFolder '_old'

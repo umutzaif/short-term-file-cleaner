@@ -12,6 +12,9 @@
 .system/config.json
 .system/protected-files.json
 .system/stats.json
+# Korunan dosyalarin kopyalari kisiseldir: asla depoya girmez
+.system/vault/
+.system/protected-files.*.json
 .system/*.log
 .system/Launcher.exe
 desktop.ini

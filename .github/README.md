@@ -7,7 +7,7 @@
 **Masaüstündeki geçici dosyalarınızı unutun. Süresi yaklaşanları size sorar, süresi dolanları kendisi temizler.**
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-blue.svg)](https://www.microsoft.com/windows)
-[![Version](https://img.shields.io/badge/sürüm-3.4.0-7c5cff.svg)](../.system/CHANGELOG.md)
+[![Version](https://img.shields.io/badge/sürüm-3.5.0-7c5cff.svg)](../.system/CHANGELOG.md)
 [![License](https://img.shields.io/badge/lisans-MIT-green.svg)](../.system/LICENSE)
 
 </div>
@@ -67,6 +67,22 @@ Uyarı ve otomatik silme süreleri, Geri Dönüşüm Kutusu seçeneği, açılı
 
 ---
 
+## 🛡️ Korunan dosyalar
+
+Bir dosyayı koruduğunuzda uygulama onun bir **kopyasını** da saklar ve dosya değiştikçe kopyayı günceller. Dosya Gezgini'nden veya başka bir programdan silinirse size bildirir:
+
+| Seçenek | Ne yapar? |
+|---------|-----------|
+| **Kurtar** | Kopyayı dosyanın eski yerine geri koyar; koruma sürer |
+| **Sil** | Kopyayı ve korumayı kaldırır. Geri Dönüşüm Kutusu açıksa kopya kutuya gider, kapalıysa kalıcı olarak silinir |
+
+![Silinen korunan dosya bildirimi](screenshots/korunan-kurtar.png)
+
+- Kopyalar uygulama açıkken güncellenir. Uygulama kapalıyken silinen dosyalar bir sonraki açılışta bildirilir; o sırada yapılmış ama kopyaya geçmemiş son değişiklikler kurtarılamaz.
+- Kopyalar aynı bilgisayarda (`.system\vault`) şifrelenmeden durur ve diskte yer kaplar. Disk arızasına karşı **yedek yerine geçmez**.
+
+---
+
 ## 📂 Ek klasörler
 
 `short-term-files` dışında, örneğin **İndirilenler** gibi istediğiniz klasörleri de takip ettirebilirsiniz: **Klasörler → Klasör Ekle**. Eklenen klasörlerdeki dosyalar da süreleri dolunca İnceleme ekranında size sorulur, korunabilir ve otomatik temizlenir.
@@ -101,7 +117,7 @@ Ayarlarınız, korunan dosya listeniz, işlem geçmişiniz ve klasördeki dosyal
 - **Tek tıkla açılan uygulama:** `Dosya Temizleyici.exe`, PowerShell penceresi açılmadan çalışır
 - **Kurulum sihirbazı:** Otomatik başlatma, masaüstü kısayolu ve klasör simgesi varsayılan olarak açık
 - **Akıllı iki aşamalı temizlik:** Önce sorar, sonra temizler
-- **Dosya koruma:** Önemli dosyalarınızı kalıcı olarak koruyun
+- **Gerçek dosya koruma:** Korunan dosyalar otomatik silinmez, birer kopyaları saklanır ve başka yoldan silinirlerse kurtarılabilir
 - **Geri Dönüşüm Kutusu desteği:** İsterseniz dosyalar kalıcı silinmek yerine Geri Dönüşüm Kutusu'na gider
 - **Korunan sistem dosyaları:** Uygulamanın kendi dosyaları gizli `.system` klasöründedir. Listelerde görünmez, silinemez ve korumaları değiştirilemez
 - **Kazanılan alan istatistiği:** Silinen dosyaların toplam boyutu Genel Bakış'ta birikir ("2,6 GB · 214 dosya temizlendi · bu ay 412 MB")
@@ -123,6 +139,7 @@ Masaüstü\short-term-files\
     ├── MainApp.ps1 · Core.ps1 · UiKit.cs · App.cs
     ├── assets\                (uygulama ve klasör simgeleri)
     ├── build\                 (geliştirici derleme betiği)
+    ├── vault\                 (korunan dosyaların kopyaları)
     ├── config.json · protected-files.json · cleanup.log
     └── CHANGELOG.md · LICENSE
 ```
